@@ -38,6 +38,14 @@ pub struct ClientBuilder {
     user_agent: String,
     secret: Vec<u8>,
     url: String,
+    /// Caller-supplied `reqwest_middleware` layers installed on top of the
+    /// SDK's built-in `LoggingMiddleware` and `JwtSigningMiddleware`. Applied
+    /// in the order they were added via [`ClientBuilder::with_middleware`];
+    /// each runs after the SDK middleware on the request path and before
+    /// them on the response path. Use for cross-cutting concerns the SDK
+    /// doesn't expose otherwise (e.g. capturing `Retry-After` headers on
+    /// 429 responses so the caller can honor server-directed backoff).
+    extra_middleware: Vec<Arc<dyn reqwest_middleware::Middleware>>,
 }
 
 impl Default for ClientBuilder {
@@ -49,6 +57,7 @@ impl Default for ClientBuilder {
             user_agent: format!("fireblocks-sdk-rs {}", env!["CARGO_PKG_VERSION"]),
             secret: vec![],
             url: String::from(FIREBLOCKS_API),
+            extra_middleware: Vec::new(),
         }
     }
 }
@@ -96,6 +105,21 @@ impl ClientBuilder {
         self
     }
 
+    /// Install an additional `reqwest_middleware` layer. Stacks after the
+    /// SDK's `LoggingMiddleware` and `JwtSigningMiddleware`; multiple calls
+    /// append in order. Accepting `Arc<dyn Middleware>` lets callers share a
+    /// middleware instance between this client and other state (e.g. a
+    /// process-wide rate limiter that needs to read `Retry-After` headers
+    /// observed by the middleware).
+    #[allow(clippy::return_self_not_must_use)]
+    pub fn with_middleware(
+        mut self,
+        middleware: Arc<dyn reqwest_middleware::Middleware>,
+    ) -> Self {
+        self.extra_middleware.push(middleware);
+        self
+    }
+
     pub fn build(self) -> Result<Client, error::FireblocksError> {
         let key = EncodingKey::from_rsa_pem(&self.secret[..])?;
         let signer = Signer::new(key, &self.api_key);
@@ -106,9 +130,12 @@ impl ClientBuilder {
             .user_agent(String::from(&self.user_agent))
             .build()
             .unwrap_or_default();
-        let client = reqwest_middleware::ClientBuilder::new(r)
+        let mut client = reqwest_middleware::ClientBuilder::new(r)
             .with(crate::log::LoggingMiddleware)
             .with(jwt_handler);
+        for m in self.extra_middleware {
+            client = client.with_arc(m);
+        }
         Ok(Client::new_with_url(
             &self.url,
             client.build(),
